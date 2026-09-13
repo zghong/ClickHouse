@@ -147,7 +147,9 @@ protected:
     void updateMaxDDLEntryID(const String & entry_name);
 
     /// Check that query should be executed on leader replica only
-    static bool taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, StoragePtr storage);
+    bool taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, StoragePtr storage, bool partition_from_non_replicated_source) const;
+
+    bool isPartitionFromNonReplicatedSource(const ASTPtr & ast_ddl) const;
 
     /// Executes query only on leader replica in case of replicated table.
     /// Queries like TRUNCATE/ALTER .../OPTIMIZE have to be executed only on one node of shard.

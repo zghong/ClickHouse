@@ -751,7 +751,11 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                     storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
                 }
 
-                task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage) && !task.is_circular_replicated;
+                const bool partition_from_non_replicated_source
+                    = storage && storage->supportsReplication() && isPartitionFromNonReplicatedSource(task.query);
+                task.execute_on_single_replica = storage
+                    && taskShouldBeExecutedOnLeader(task.query, storage, partition_from_non_replicated_source)
+                    && !task.is_circular_replicated;
             }
 
             if (task.execute_on_single_replica)
@@ -815,7 +819,26 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
 }
 
 
-bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr storage)
+bool DDLWorker::isPartitionFromNonReplicatedSource(const ASTPtr & ast_ddl) const
+{
+    const auto * alter = ast_ddl->as<ASTAlterQuery>();
+    if (!alter || !alter->isReplacePartitionAlter())
+        return false;
+
+    bool has_non_replicated_source = false;
+    for (const auto & child : alter->command_list->children)
+    {
+        const auto & command = child->as<const ASTAlterCommand &>();
+        auto source_id = context->resolveStorageID({command.from_database, command.from_table});
+        auto source = DatabaseCatalog::instance().getTable(source_id, context);
+        has_non_replicated_source |= !source->supportsReplication();
+    }
+
+    return has_non_replicated_source;
+}
+
+bool DDLWorker::taskShouldBeExecutedOnLeader(
+    const ASTPtr & ast_ddl, const StoragePtr storage, bool partition_from_non_replicated_source) const
 {
     /// Pure DROP queries have to be executed on each node separately
     if (auto * query = ast_ddl->as<ASTDropQuery>(); query && query->kind != ASTDropQuery::Kind::Truncate)
@@ -842,6 +865,21 @@ bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const Stora
             alter->isCommentAlter() ||
             alter->isSettingsOrCommentAlter())
             return false;
+        /// `ATTACH PARTITION FROM` a local source must run on every replica.
+        /// `REPLACE PARTITION FROM` is ambiguous because there is no way to choose
+        /// which replica-local source should replace the destination partition.
+        if (partition_from_non_replicated_source)
+        {
+            for (const auto & child : alter->command_list->children)
+            {
+                if (child->as<const ASTAlterCommand &>().replace)
+                    throw Exception(
+                        ErrorCodes::NOT_IMPLEMENTED,
+                        "`REPLACE PARTITION FROM` cannot be executed `ON CLUSTER` when the destination table is replicated "
+                        "and the source table is not replicated");
+            }
+            return false;
+        }
     }
 
     return storage->supportsReplication();
