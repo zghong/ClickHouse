@@ -504,6 +504,11 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
         {
             ostr << ' ';
             print_database_table();
+            if (type == Type::REFRESH_VIEW && wait_refresh)
+            {
+                ostr << ' ';
+                print_keyword("SYNC");
+            }
             break;
         }
         case Type::STOP:
@@ -786,6 +791,8 @@ void ASTSystemQuery::writeJSON(WriteBuffer & out) const
     }
     if (fake_time_for_view.has_value())
         w.writeString("fake_time_for_view", *fake_time_for_view);
+    if (wait_refresh)
+        w.writeString("wait_refresh", "true");
     if (!tables.empty())
     {
         w.writeKey("tables");
@@ -976,6 +983,8 @@ void ASTSystemQuery::readJSON(const Poco::JSON::Object & json)
     src_replicas = r.readStringArray("src_replicas");
     if (r.has("fake_time_for_view"))
         fake_time_for_view = r.getString("fake_time_for_view");
+    if (r.has("wait_refresh"))
+        wait_refresh = r.getString("wait_refresh") == "true";
     if (r.has("tables"))
     {
         auto arr = r.getArray("tables");

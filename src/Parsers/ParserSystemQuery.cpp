@@ -698,6 +698,9 @@ bool ParserSystemQuery::parseImpl(IParser::Pos & pos, ASTPtr & node, Expected & 
         case Type::REFRESH:
             if (!parseDatabaseAndTableAsAST(pos, expected, res->database, res->table))
                 return false;
+            /// SYSTEM REFRESH VIEW ... SYNC: trigger the refresh and wait for it to complete.
+            if (res->type == Type::REFRESH_VIEW)
+                res->wait_refresh = ParserKeyword{Keyword::SYNC}.ignore(pos, expected);
             break;
 
         case Type::START_VIEWS:

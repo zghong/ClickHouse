@@ -262,6 +262,9 @@ public:
     /// which is a property of the running server, not of the query text, so the interpreter does it.
     std::optional<String> fake_time_for_view;
 
+    /// SYSTEM REFRESH VIEW ... SYNC: trigger the refresh and wait for it to complete.
+    bool wait_refresh = false;
+
     ASTPtr scheduled_merge_parts;
 
     String getID(char) const override { return "SYSTEM query"; }
