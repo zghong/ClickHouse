@@ -858,6 +858,12 @@ If the view is in a Replicated or Shared database, the request is shared with al
 SYSTEM REFRESH VIEW [db.]name
 ```
 
+With the `SYNC` modifier, the query also waits for the triggered refresh to complete (like [`SYSTEM WAIT VIEW`](#wait-view)), and throws an exception if the refresh fails. Note that the wait may take a long time if the view is stopped (e.g. with [`SYSTEM STOP VIEW`](#stop-view)) and the refresh can only be taken over by another replica; use `KILL QUERY` or a time limit to interrupt it.
+
+```sql
+SYSTEM REFRESH VIEW [db.]name SYNC
+```
+
 ### SYSTEM WAIT VIEW {#wait-view}
 
 Waits for the running refresh to complete. If no refresh is running, returns immediately. If the latest refresh attempt failed, reports an error.
