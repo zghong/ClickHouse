@@ -1033,7 +1033,13 @@ BlockIO InterpreterSystemQuery::execute()
             break;
         case Type::REFRESH_VIEW:
             for (const auto & task : getRefreshTasks())
+            {
                 task->run();
+                /// SYSTEM REFRESH VIEW ... SYNC: wait for the triggered refresh to complete.
+                /// Throws on refresh failure, so a successful return means the refresh succeeded.
+                if (query.wait_refresh)
+                    task->wait(getContext());
+            }
             break;
         case Type::WAIT_VIEW:
             for (const auto & task : getRefreshTasks())
