@@ -28,6 +28,11 @@ void MergeTreeDataPartTTLInfo::update(const MergeTreeDataPartTTLInfo & other_inf
         min = other_info.min;
 
     max = std::max(other_info.max, max);
+    /// Provenance follows the winning max: when several entries merge, the expression of the
+    /// part-max producer is the one a reader should compare against the current table TTL.
+    if (other_info.max >= max)
+        source_expression = other_info.source_expression;
+
     if (ttl_finished.has_value())
         ttl_finished = ttl_finished.value() && other_info.finished();
     else
@@ -50,7 +55,8 @@ void MergeTreeDataPartTTLInfos::update(const MergeTreeDataPartTTLInfos & other_i
 
     for (const auto & [name, ttl_info] : other_infos.group_by_ttl)
     {
-        const MergeTreeDataPartTTLInfo not_finished_ttl_info{ .min = ttl_info.min, .max = ttl_info.max, .ttl_finished = false };
+        const MergeTreeDataPartTTLInfo not_finished_ttl_info{
+            .min = ttl_info.min, .max = ttl_info.max, .ttl_finished = false, .source_expression = ttl_info.source_expression};
         group_by_ttl[name].update(not_finished_ttl_info);
         updatePartMinMaxTTL(not_finished_ttl_info);
     }
@@ -99,6 +105,9 @@ void MergeTreeDataPartTTLInfos::read(ReadBuffer & in)
 
         if (table.has("finished"))
             table_ttl.ttl_finished = table["finished"].getUInt();
+
+        if (table.has("source_expression"))
+            table_ttl.source_expression = table["source_expression"].getString();
 
         updatePartMinMaxTTL(table_ttl);
     }
@@ -179,6 +188,11 @@ void MergeTreeDataPartTTLInfos::write(WriteBuffer & out) const
         writeIntText(table_ttl.max, out);
         writeString(R"(,"finished":)", out);
         writeIntText(static_cast<uint8_t>(table_ttl.finished()), out);
+        if (!table_ttl.source_expression.empty())
+        {
+            writeString(R"(,"source_expression":)", out);
+            writeString(doubleQuoteString(table_ttl.source_expression), out);
+        }
         writeString("}", out);
     }
 

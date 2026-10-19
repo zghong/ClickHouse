@@ -25,6 +25,17 @@ struct MergeTreeDataPartTTLInfo
     /// to select such parts for TTL again. But make sense to recalculate TTL
     /// again for merge with multiple parts.
     std::optional<bool> ttl_finished;
+
+    /// The rows-TTL expression which produced `min`/`max`, recorded by every part writer
+    /// (insert, merge, mutation) before ttl.txt is serialized and restored on part load, so it
+    /// travels with the part through the replication protocol. It lets consumers decide whether
+    /// the stored min/max were computed under the *current* table TTL definition: a part adopted
+    /// from another table (MOVE/REPLACE/ATTACH PARTITION, fetch) carries the source table's
+    /// expression here. Only the table TTL entry uses it; an empty string means "unknown
+    /// provenance" (parts written before this field existed, non-table TTL entries), which
+    /// consumers must treat as untrusted.
+    String source_expression;
+
     bool finished() const { return ttl_finished.value_or(false); }
     bool initialized() const { return min != 0 || max != 0; }
 

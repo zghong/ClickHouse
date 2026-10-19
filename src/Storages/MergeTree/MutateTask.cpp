@@ -2290,6 +2290,13 @@ static void finalizeMutatedPart(
     if (execute_ttl_type != ExecuteTTLType::NONE)
     {
         /// Write a file with ttl infos in json format.
+        /// Stamp the rows-TTL provenance so the TTL short-circuit in later mutations can verify
+        /// that the stored min/max were computed under the current table TTL definition
+        /// (matches MergedBlockOutputStream::finalizePartOnDisk).
+        if (metadata_snapshot->hasRowsTTL())
+            new_data_part->ttl_infos.table_ttl.source_expression
+                = metadata_snapshot->getRowsTTL().expression_ast->formatIgnoringRedundantParentheses();
+
         auto out_ttl = new_data_part->getDataPartStorage().writeFile("ttl.txt", 4096, context->getWriteSettings());
         HashingWriteBuffer out_hashing(*out_ttl);
         new_data_part->ttl_infos.write(out_hashing);

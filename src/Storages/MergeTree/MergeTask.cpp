@@ -1263,7 +1263,7 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
         /// it clears everything with `data_part->ttl_infos = {}`, then
         /// TTLDeleteAlgorithm::finalize sets table_ttl = {0, 0, finished}.
         global_ctx->new_data_part->ttl_infos = {};
-        global_ctx->new_data_part->ttl_infos.table_ttl = {0, 0, true};
+        global_ctx->new_data_part->ttl_infos.table_ttl = {0, 0, true, {}};
 
         /// No rows means no projection data to merge or rebuild, and the bookkeeping that would
         /// have announced some was skipped above, so there is nothing to undo here.

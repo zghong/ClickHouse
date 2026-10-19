@@ -414,6 +414,16 @@ MergedBlockOutputStream::WrittenFiles MergedBlockOutputStream::finalizePartOnDis
 
     if (!new_part->ttl_infos.empty())
     {
+        /// Stamp the rows-TTL expression which produced the table TTL min/max. Consumers
+        /// (TTL short-circuiting in mutations) compare it against the current table definition
+        /// to decide whether the stored values can be trusted. Merge aggregation propagates the
+        /// stamp of the part-max producer via `MergeTreeDataPartTTLInfo::update`; stamping here
+        /// on top re-anchors the entry to the definition this part was written under. Other TTL
+        /// families do not need it: only the whole-part drop decision reads the table TTL entry.
+        if (metadata_snapshot->hasRowsTTL())
+            new_part->ttl_infos.table_ttl.source_expression
+                = metadata_snapshot->getRowsTTL().expression_ast->formatIgnoringRedundantParentheses();
+
         write_hashed_file("ttl.txt", [&](auto & buffer)
         {
             new_part->ttl_infos.write(buffer);
