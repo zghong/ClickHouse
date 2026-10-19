@@ -1379,6 +1379,13 @@ public:
         const WriteSettings & write_settings,
         bool must_on_same_disk);
 
+    /// Rewrite ttl.txt of a part so that it matches the part's in-memory ttl_infos, and update
+    /// the part's checksums accordingly. Used when a caller changed the in-memory table-TTL
+    /// entry of a (temporary, not yet committed) part: the shift-derived entry of an
+    /// untouched-part mutation clone, or the invalidated/shifted entry of a part adopted from
+    /// another table.
+    static void rewriteTTLFileForAdoptedPart(IMergeTreeDataPart & part);
+
     /// Clone part for shared merge tree
     MergeTreeData::MutableDataPartPtr cloneAndLoadDataPartOnSameDiskTransacitonal(
         const MergeTreeData::DataPartPtr & src_part,

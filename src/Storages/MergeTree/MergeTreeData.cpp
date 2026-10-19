@@ -13451,6 +13451,33 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
     return std::make_pair(dst_data_part, std::move(temporary_directory_lock));
 }
 
+void MergeTreeData::rewriteTTLFileForAdoptedPart(IMergeTreeDataPart & part)
+{
+    auto & part_storage = part.getDataPartStorage();
+
+    /// Serialize the new ttl.txt bytes first so the write is a single swap of the file body.
+    WriteBufferFromOwnString ttl_buffer;
+    part.ttl_infos.write(ttl_buffer);
+    const String & new_content = ttl_buffer.str();
+
+    /// The part is still temporary (tmp_ prefix), so writing in place is safe. Both the hashing
+    /// decorator and the underlying file buffer must be finalized: an unfinalized buffer aborts
+    /// in its destructor.
+    {
+        auto out = part_storage.writeFile("ttl.txt", 4096, part.storage.getContext()->getWriteSettings());
+        HashingWriteBuffer out_hashing(*out);
+        out_hashing.write(new_content.data(), new_content.size());
+        out_hashing.finalize();
+        out->finalize();
+        part.checksums.files["ttl.txt"].file_size = out_hashing.count();
+        part.checksums.files["ttl.txt"].file_hash = out_hashing.getHash();
+    }
+
+    /// checksums.txt must be rewritten too: the caller may have hardlinked it, and the committed
+    /// checksums are what replicas verify against.
+    part.writeChecksums(part.checksums, part.storage.getContext()->getWriteSettings());
+}
+
 bool MergeTreeData::canUseAdaptiveGranularity() const
 {
     const auto settings = getSettings();
