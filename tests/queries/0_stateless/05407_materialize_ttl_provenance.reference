@@ -1,0 +1,11 @@
+expired_short_circuit	0
+repeat_materialize	0
+alive_clone	1	7
+before_relax	0
+shift_derived_alive	0	[]
+calendar_derived_alive	0	0
+base_change_pipeline	0
+adopt_no_ttl	2	[11,12]
+adopt_shift	1	13
+move_same_def	3
+merged_stamp_trusted	2	[21,22]
