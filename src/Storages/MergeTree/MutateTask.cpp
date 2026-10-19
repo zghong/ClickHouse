@@ -12,6 +12,10 @@
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/MergeTreeDataPartTTLInfo.h>
 #include <Storages/MergeTree/MutateTask.h>
+#include <Storages/MergeTree/TTLShiftDerivation.h>
+
+#include <Common/DateLUT.h>
+#include <Common/DateLUTImpl.h>
 
 #include <Columns/ColumnsNumber.h>
 #include <Columns/ColumnConst.h>
@@ -4747,14 +4751,156 @@ bool MutateTask::prepare()
         }
     }
 
-    auto is_storage_touched = isStorageTouchedByMutations(
-        ctx->source_part,
-        mutations_snapshot,
-        ctx->metadata_snapshot,
-        *commands_for_execution,
-        context_for_reading,
-        [&my_ctx = *ctx](const Progress &) { my_ctx.checkOperationIsNotCanceled(); }
-    );
+    static constexpr IsStorageTouched no_rows_touched{.any_rows_affected = false, .all_rows_affected = false};
+    bool threw_short_circuit = false;
+
+    /// Shift-derived TTL reuse state, produced inside the short-circuit check below and consumed
+    /// by the untouched-part clone path (which persists the shifted entry + new stamp on the
+    /// clone). Zero-initialized when the trusted-stamp path was taken or the derivation failed.
+    bool ttl_shift_derivation_applies = false;
+    Int64 ttl_shift_eff_min = 0;
+    Int64 ttl_shift_eff_max = 0;
+    String ttl_shift_current_text;
+
+    auto is_storage_touched = [&]() -> IsStorageTouched
+    {
+        /// TTL short-circuit: a fully-expired part under an unconditional rows TTL with
+        /// `ttl_only_drop_parts` produces an empty part anyway (the drop decorator replaces it
+        /// after the pipeline), and a fully-alive part is not changed at all. Skip the whole
+        /// pipeline when we can prove what the part's stored table-TTL entry says under the
+        /// current TTL definition: the provenance stamp (`source_expression`) is written by
+        /// every writer on this table, so a match means the stored min/max are trustworthy,
+        /// and a shiftable stamp lets the boundaries be derived without the data. Parts with
+        /// an empty stamp (legacy parts, freshly adopted parts) fall back to the normal path.
+        if ((*ctx->data->getSettings())[MergeTreeSetting::ttl_only_drop_parts] && ctx->metadata_snapshot->hasOnlyRowsTTL()
+            && std::ranges::all_of(
+                *commands_for_execution, [](const auto & command) { return command.type == MutationCommand::MATERIALIZE_TTL; })
+            && !ctx->source_part->isEmpty() && !(*ctx->data->getSettings())[MergeTreeSetting::materialize_ttl_recalculate_only])
+        {
+            const auto & rows_ttl = ctx->metadata_snapshot->getRowsTTL();
+            const auto & table_ttl_info = ctx->source_part->ttl_infos.table_ttl;
+            const String current_ttl_text = rows_ttl.expression_ast->formatIgnoringRedundantParentheses();
+            const bool ttl_entry_trusted = table_ttl_info.source_expression == current_ttl_text;
+
+            /// First-time MODIFY TTL support: when the part carries a provenance stamp of a
+            /// different rows-TTL expression, the stored min/max can still be reused without
+            /// reading data if the new expression is the old one shifted by a precisely-known
+            /// constant amount (`tryDeriveTTLShift` in TTLShiftDerivation.h). It returns
+            /// nothing when the pair is out of scope (different bases, unsupported units,
+            /// unparsable stamp), in which case the part falls back to the full pipeline.
+            std::optional<TTLShiftDerivation> derived_shift;
+            if (!ttl_entry_trusted && !table_ttl_info.source_expression.empty())
+                derived_shift = tryDeriveTTLShift(
+                    table_ttl_info.source_expression,
+                    rows_ttl.expression_ast,
+                    rows_ttl.expression_source_columns);
+
+            /// Compute the effective min/max under the current TTL definition: either the stored
+            /// values (trusted stamp) or the stored boundaries passed through the derived shift
+            /// (see TTLShiftDerivation.h for why applying it to the two endpoints is exact).
+            auto apply_shift = [&](time_t boundary) -> time_t
+            {
+                const auto & date_lut = DateLUT::serverTimezoneInstance();
+                Int64 result = static_cast<Int64>(boundary);
+                if (derived_shift->shift_seconds)
+                    result += derived_shift->shift_seconds;
+                if (derived_shift->shift_days)
+                    result = static_cast<Int64>(date_lut.addDays(static_cast<UInt32>(result), derived_shift->shift_days));
+                if (derived_shift->shift_months)
+                    result = static_cast<Int64>(date_lut.addMonths(static_cast<UInt32>(result), derived_shift->shift_months));
+                return static_cast<time_t>(result);
+            };
+
+            const bool derivation_applies = derived_shift.has_value();
+            const Int64 eff_min = ttl_entry_trusted || derivation_applies
+                ? (ttl_entry_trusted ? static_cast<Int64>(table_ttl_info.min) : static_cast<Int64>(apply_shift(table_ttl_info.min)))
+                : 0;
+            const Int64 eff_max = ttl_entry_trusted || derivation_applies
+                ? (ttl_entry_trusted ? static_cast<Int64>(table_ttl_info.max) : static_cast<Int64>(apply_shift(table_ttl_info.max)))
+                : 0;
+            LOG_TRACE(
+                ctx->log,
+                "TTL shift derivation: part={}, stamp='{}' current='{}' trusted={} derived={} shift_seconds={} shift_days={} shift_months={} "
+                "eff_min={} eff_max={}",
+                ctx->source_part->name,
+                table_ttl_info.source_expression,
+                current_ttl_text,
+                ttl_entry_trusted,
+                derivation_applies,
+                derived_shift ? derived_shift->shift_seconds : 0,
+                derived_shift ? derived_shift->shift_days : 0,
+                derived_shift ? derived_shift->shift_months : 0,
+                eff_min,
+                eff_max);
+
+            /// `min == 0` means the entry was never initialized: an uninitialized entry cannot
+            /// prove anything about the part.
+            const bool ttl_usable = (ttl_entry_trusted || derivation_applies) && eff_min != 0;
+
+            if (derivation_applies)
+            {
+                ttl_shift_derivation_applies = true;
+                ttl_shift_eff_min = eff_min;
+                ttl_shift_eff_max = eff_max;
+                ttl_shift_current_text = current_ttl_text;
+            }
+
+            if (ttl_usable && eff_max <= static_cast<Int64>(ctx->time_of_mutation))
+            {
+                LOG_TRACE(
+                    ctx->log,
+                    "Part {} is fully expired under the current rows TTL (max={}{}), short-circuiting MATERIALIZE TTL mutation to an empty "
+                    "part",
+                    ctx->source_part->name,
+                    eff_max,
+                    ttl_entry_trusted ? "" : " (shift-derived)");
+
+                auto [empty_part, tmp_dir_holder] = ctx->data->createEmptyPart(
+                    ctx->future_part->part_info,
+                    ctx->source_part->partition,
+                    ctx->future_part->name,
+                    ctx->source_part->getMetadataSnapshot(),
+                    ctx->txn,
+                    /*patch_part_index=*/ std::nullopt);
+
+                ctx->temporary_directory_lock = std::move(tmp_dir_holder);
+                ProfileEvents::increment(ProfileEvents::MutationCreatedEmptyParts);
+                promise.set_value(std::move(empty_part));
+                threw_short_circuit = true;
+                return no_rows_touched;
+            }
+
+            /// Relaxation shortcut: with a trusted (or shiftable) entry and `min > mutation time`,
+            /// no row can be expired under the current TTL, so the mutation is a no-op for this
+            /// part - reporting "nothing affected" routes the part through the untouched-part
+            /// clone path below (hardlinked files, no data rewrite), which produces exactly the
+            /// part a full MATERIALIZE TTL pipeline would. This makes TTL relaxations (e.g.
+            /// 3 months -> 6 months) cost zero data IO instead of a whole-table rewrite.
+            if (ttl_usable && eff_min > static_cast<Int64>(ctx->time_of_mutation))
+            {
+                LOG_TRACE(
+                    ctx->log,
+                    "Part {} has no rows expired under the current rows TTL (min={}{}), skipping MATERIALIZE TTL mutation via untouched-part "
+                    "clone",
+                    ctx->source_part->name,
+                    eff_min,
+                    ttl_entry_trusted ? "" : " (shift-derived)");
+                return no_rows_touched;
+            }
+        }
+
+        return isStorageTouchedByMutations(
+            ctx->source_part,
+            mutations_snapshot,
+            ctx->metadata_snapshot,
+            *commands_for_execution,
+            context_for_reading,
+            [&my_ctx = *ctx](const Progress &) { my_ctx.checkOperationIsNotCanceled(); }
+        );
+    }();
+
+    if (threw_short_circuit)
+        return false;
 
     if (!is_storage_touched.any_rows_affected)
     {
@@ -4792,6 +4938,20 @@ bool MutateTask::prepare()
                 ctx->source_part, "tmp_clone_", ctx->future_part->part_info, ctx->metadata_snapshot, clone_params, ctx->context->getReadSettings(), ctx->context->getWriteSettings(), true/*must_on_same_disk*/);
             part->getDataPartStorage().beginTransaction();
             ctx->temporary_directory_lock = std::move(lock);
+        }
+
+        /// When the no-op decision was made through the shift derivation (the source part's
+        /// provenance stamp names a different, shiftable rows-TTL expression), persist the
+        /// shifted entry and the new stamp on the clone: the hardlinked ttl.txt otherwise keeps
+        /// the old definition's values, and a following MATERIALIZE TTL would have to re-derive
+        /// from the stale chain instead of trusting the stamp directly.
+        if (ttl_shift_derivation_applies)
+        {
+            part->ttl_infos.table_ttl.min = static_cast<time_t>(ttl_shift_eff_min);
+            part->ttl_infos.table_ttl.max = static_cast<time_t>(ttl_shift_eff_max);
+            part->ttl_infos.table_ttl.source_expression = ttl_shift_current_text;
+            part->ttl_infos.updatePartMinMaxTTL(part->ttl_infos.table_ttl);
+            MergeTreeData::rewriteTTLFileForAdoptedPart(*part);
         }
 
         ProfileEvents::increment(ProfileEvents::MutationUntouchedParts);
