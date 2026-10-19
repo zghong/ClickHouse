@@ -9902,6 +9902,14 @@ Pipe MergeTreeData::alterPartition(
                     }
                     break;
                 }
+
+                /// The moved parts are committed by now, and the merges blockers held inside the
+                /// move implementations are released: a part whose table-TTL entry was
+                /// invalidated gets its refresh mutation at this point, so the mutation version
+                /// is above the part's block number (the mutation applies to it) and the
+                /// mutation selector can pick the partition up (see cloneAndLoadDataPart and
+                /// postponeAdoptedPartsTTLRefresh).
+                scheduleTTLRefreshForPartsAwaitingRefresh(query_context);
             }
             break;
 
@@ -9927,6 +9935,14 @@ Pipe MergeTreeData::alterPartition(
                 /// active one.
                 from_storage_merge_tree->waitForOutdatedPartsToBeLoaded();
                 replacePartitionFrom(from_storage, command.partition, command.replace, query_context);
+
+                /// The adopted parts are committed by now, and the partition merges blocker held
+                /// inside replacePartitionFrom is released: a part whose table-TTL entry was
+                /// invalidated gets its refresh mutation at this point, so the mutation version
+                /// is above the part's block number (the mutation applies to it) and the
+                /// mutation selector can pick the partition up (see cloneAndLoadDataPart and
+                /// postponeAdoptedPartsTTLRefresh).
+                scheduleTTLRefreshForPartsAwaitingRefresh(query_context);
             }
             break;
 
@@ -13461,8 +13477,10 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
     ///    exact monotone shift of `TTLShiftDerivation` - still without reading any data.
     /// 3. Anything else (no stamp, unparsable stamp, different base, conditional TTL): drop the
     ///    entry (a zero entry means "no TTL calculated", which merges already treat
-    ///    conservatively via force_ttl and which nothing can silently mis-drop on) and let a
-    ///    later MATERIALIZE TTL mutation refresh it from the data.
+    ///    conservatively via force_ttl and which nothing can silently mis-drop on). Callers that
+    ///    adopt parts schedule a MATERIALIZE TTL mutation of the affected partition after the
+    ///    parts are committed (see scheduleAdoptedPartsTTLRefresh), which recomputes the entry
+    ///    from the data.
     ///
     /// Cases 2 and 3 rewrite ttl.txt under a dedicated storage transaction: the clone
     /// transaction above is already committed, and packed storage requires a transaction for
@@ -13543,10 +13561,10 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
             }
             destination_storage.commitTransaction();
 
-            /// The zeroed entry is now persisted and the part is safe on this table. Restore the
-            /// precise boundaries in the background through a recalculate-only MATERIALIZE TTL
-            /// mutation of this partition - see scheduleAdoptedPartsTTLRefresh.
-            scheduleAdoptedPartsTTLRefresh(dst_data_part->info.getPartitionId(), getContext());
+            /// The part is not committed yet (its block number is allocated after this point), so
+            /// the refresh mutation is postponed until the adoption command commits the parts -
+            /// see postponeAdoptedPartsTTLRefresh.
+            postponeAdoptedPartsTTLRefresh(dst_data_part->info.getPartitionId());
         }
     }
 
@@ -13554,12 +13572,30 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
     return std::make_pair(dst_data_part, std::move(temporary_directory_lock));
 }
 
+void MergeTreeData::postponeAdoptedPartsTTLRefresh(const String & partition_id)
+{
+    std::lock_guard lock(adopted_parts_ttl_refresh_mutex);
+    partitions_awaiting_adopted_parts_ttl_refresh.insert(partition_id);
+}
+
+void MergeTreeData::scheduleTTLRefreshForPartsAwaitingRefresh(ContextPtr query_context)
+{
+    std::set<String> partition_ids;
+    {
+        std::lock_guard lock(adopted_parts_ttl_refresh_mutex);
+        partition_ids.swap(partitions_awaiting_adopted_parts_ttl_refresh);
+    }
+
+    for (const auto & partition_id : partition_ids)
+        scheduleAdoptedPartsTTLRefresh(partition_id, query_context);
+}
+
 void MergeTreeData::scheduleAdoptedPartsTTLRefresh(const String & partition_id, ContextPtr query_context)
 {
-    /// The zero entry persisted by the adoption itself already keeps the table safe: nothing can
-    /// silently mis-drop on it, and merges treat it conservatively via force_ttl. The mutation
-    /// below only restores the precise boundaries early, so every failure path just delays that
-    /// and must not fail the adopt command.
+    /// The zero entries persisted by the adoption already keep the table safe: nothing can
+    /// silently mis-drop on them, and merges treat them conservatively via force_ttl. The
+    /// mutation below refreshes the boundaries early (per the table's regular MATERIALIZE TTL
+    /// semantics), so every failure path just delays that and must not fail the adopt command.
     try
     {
         /// Deduplicate: a partition adopted several times in one command (or while a previous
@@ -13597,20 +13633,20 @@ void MergeTreeData::scheduleAdoptedPartsTTLRefresh(const String & partition_id, 
         MutationCommands commands;
         commands.push_back(std::move(command));
 
-        /// The refresh must only recalculate ttl_infos, never rewrite the part's data files (the
-        /// stored rows are exactly what the source table had), regardless of the user's global
-        /// settings and of the table's `ttl_only_drop_parts`. The switch is read from the
-        /// context the mutation runs under, so force it on a copy of the global context: the
-        /// caller's query context could carry user-provided values and constraints.
-        auto internal_context = Context::createCopy(query_context->getGlobalContext());
-        internal_context->setSetting("materialize_ttl_recalculate_only", true);
-        internal_context->setSetting("mutations_sync", Field(0));
+        /// The refresh mutation follows the regular MATERIALIZE TTL semantics of the table: it
+        /// re-evaluates the current rows TTL, refreshes the zeroed entries and stamps them under
+        /// the current definition. Its aggressiveness (recalculate-only vs rewriting expired
+        /// rows away) is controlled by the table's own settings, exactly as for a user-triggered
+        /// MATERIALIZE TTL - the automatic refresh must not behave differently.
+        /// The caller's context is copied so a session that asked for synchronous mutations
+        /// (`mutations_sync`) also waits for the refresh, which keeps tests deterministic.
+        auto internal_context = Context::createCopy(query_context);
 
         LOG_TRACE(log, "Scheduling table TTL refresh mutation for partition {} of {}",
             partition_id, getStorageID().getNameForLogs());
 
-        /// The shared implementation enqueues the mutation for asynchronous execution
-        /// (`mutations_sync = 0` on the internal context) and coordinates replicas on the way.
+        /// The shared implementation enqueues the mutation for asynchronous execution and
+        /// coordinates replicas on the way.
         std::static_pointer_cast<IStorage>(shared_from_this())->mutate(commands, internal_context);
     }
     catch (Exception & e)

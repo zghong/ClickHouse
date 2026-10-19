@@ -1386,16 +1386,30 @@ public:
     /// another table.
     static void rewriteTTLFileForAdoptedPart(IMergeTreeDataPart & part);
 
-    /// Refresh the invalidated table-TTL entry of an adopted part: schedule a MATERIALIZE TTL
-    /// mutation restricted to `partition_id` that recomputes the entry from the part's data.
-    /// The mutation runs recalculate-only regardless of the user's global settings, so it never
-    /// rewrites the part's data files - the stored rows are exactly what the source table had.
-    /// Fire-and-forget: the zero entry persisted by the adoption itself already keeps the table
-    /// safe, so any failure here only delays the refresh and is logged, not thrown.
-    /// Does nothing when an equivalent mutation for the partition is already pending, or when
-    /// the storage cannot accept a mutation right now (e.g. a readonly replica: the entry stays
-    /// zero and a local merge refreshes it through force_ttl instead).
+    /// Refresh the zeroed table-TTL entries of parts adopted into `partition_id`: schedule a
+    /// MATERIALIZE TTL mutation of the partition that recomputes the entries from the parts'
+    /// data. Must be called after the adopted parts are committed (their block numbers must be
+    /// below the mutation version, otherwise the mutation skips them) - the adoption callers
+    /// call it right after the part commit. The mutation follows the regular MATERIALIZE TTL
+    /// semantics of the table: it re-evaluates the current rows TTL and stamps the refreshed
+    /// entries under the current definition. Fire-and-forget: the zero entries persisted by
+    /// the adoption already keep the table safe, so any failure here only delays the refresh
+    /// and is logged, not thrown. Does nothing when an equivalent mutation for the partition is
+    /// already pending, or when the storage cannot accept a mutation right now (e.g. a readonly
+    /// replica: the entries stay zero and a local merge refreshes them through force_ttl).
     void scheduleAdoptedPartsTTLRefresh(const String & partition_id, ContextPtr query_context);
+
+    /// Record `partition_id` as having adopted parts with zeroed table-TTL entries that await
+    /// their refresh mutation. Called during the adoption (while the parts are not committed
+    /// yet, so a mutation scheduled right here would get a version below the parts' block
+    /// numbers and would skip them); the caller drains the set with
+    /// `scheduleTTLRefreshForPartsAwaitingRefresh` after the parts are committed.
+    void postponeAdoptedPartsTTLRefresh(const String & partition_id);
+
+    /// Schedule the refresh mutations for all partitions recorded by
+    /// `postponeAdoptedPartsTTLRefresh` (and clear the set). No-op when the table has no rows
+    /// TTL - zeroed entries cannot appear.
+    void scheduleTTLRefreshForPartsAwaitingRefresh(ContextPtr query_context);
 
     /// Clone part for shared merge tree
     MergeTreeData::MutableDataPartPtr cloneAndLoadDataPartOnSameDiskTransacitonal(
@@ -1695,6 +1709,12 @@ public:
     std::map<String, EmergingPartInfo> currently_emerging_big_parts;
     /// Mutex for currently_submerging_parts and currently_emerging_parts
     mutable std::mutex currently_submerging_emerging_mutex;
+
+    /// Partitions of this table that contain adopted parts with zeroed table-TTL entries whose
+    /// refresh mutations have not been scheduled yet. Guarded by
+    /// `adopted_parts_ttl_refresh_mutex`; see postponeAdoptedPartsTTLRefresh.
+    mutable std::mutex adopted_parts_ttl_refresh_mutex;
+    std::set<String> partitions_awaiting_adopted_parts_ttl_refresh TSA_GUARDED_BY(adopted_parts_ttl_refresh_mutex);
 
     /// Used for freezePartitionsByMatcher and unfreezePartitionsByMatcher
     using MatcherFn = std::function<bool(const String &)>;

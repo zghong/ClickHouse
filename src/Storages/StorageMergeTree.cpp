@@ -4304,6 +4304,12 @@ void StorageMergeTree::replacePartitionFrom(const StoragePtr & source_table, con
         PartLog::addNewParts(getContext(), PartLog::createPartLogEntries(dst_parts, watch.elapsed()), ExecutionStatus::fromCurrentException("", true));
         throw;
     }
+
+    /// NOTE: the refresh mutation for adopted parts with zeroed table-TTL entries is scheduled
+    /// by `MergeTreeData::alterPartition` after this function returns: this function holds the
+    /// partition merges blocker until it returns, and the background mutation selector skips
+    /// partitions with an active blocker - scheduling here would stall the refresh (and a
+    /// synchronous `mutations_sync` caller forever). See alterPartition.
 }
 
 /// `std::lock` + `std::adopt_lock` pattern for two mutexes is correct but opaque to
@@ -4510,6 +4516,12 @@ void StorageMergeTree::movePartitionToTable(const StoragePtr & dest_table, const
     }
 
     clearOldPartsFromFilesystem();
+
+    /// NOTE: the refresh mutation for adopted parts with zeroed table-TTL entries is scheduled
+    /// by `MergeTreeData::alterPartition` (the MOVE branch) after this function returns: this
+    /// function holds the global merges blocker until it returns, and the background mutation
+    /// selector skips partitions with an active blocker - scheduling here would stall the
+    /// refresh (and a synchronous `mutations_sync` caller forever). See alterPartition.
 }
 
 ActionLock StorageMergeTree::getActionLock(StorageActionBlockType action_type)

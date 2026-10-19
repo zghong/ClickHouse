@@ -10168,6 +10168,13 @@ void StorageReplicatedMergeTree::movePartitionToTable(const StoragePtr & dest_ta
         /// Cleaning possibly stored information about parts from /quorum/last_part node in ZooKeeper.
         cleanLastPartNode(partition_id);
 
+        temporary_parts_locks.clear();
+
+        /// NOTE: the refresh mutation for adopted parts with zeroed table-TTL entries is scheduled
+        /// by `MergeTreeData::alterPartition` (the MOVE branch) after this function returns: this
+        /// function holds replication-queue blockers until it returns, and the mutation selector
+        /// skips partitions with an active blocker - scheduling here would stall the refresh (and
+        /// a synchronous `mutations_sync` caller forever). See alterPartition.
         return;
     }
 
