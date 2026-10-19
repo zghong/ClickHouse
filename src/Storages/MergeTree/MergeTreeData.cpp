@@ -13542,11 +13542,98 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
                 throw;
             }
             destination_storage.commitTransaction();
+
+            /// The zeroed entry is now persisted and the part is safe on this table. Restore the
+            /// precise boundaries in the background through a recalculate-only MATERIALIZE TTL
+            /// mutation of this partition - see scheduleAdoptedPartsTTLRefresh.
+            scheduleAdoptedPartsTTLRefresh(dst_data_part->info.getPartitionId(), getContext());
         }
     }
 
     dst_data_part->modification_time = dst_part_storage->getLastModified().epochTime();
     return std::make_pair(dst_data_part, std::move(temporary_directory_lock));
+}
+
+void MergeTreeData::scheduleAdoptedPartsTTLRefresh(const String & partition_id, ContextPtr query_context)
+{
+    /// The zero entry persisted by the adoption itself already keeps the table safe: nothing can
+    /// silently mis-drop on it, and merges treat it conservatively via force_ttl. The mutation
+    /// below only restores the precise boundaries early, so every failure path just delays that
+    /// and must not fail the adopt command.
+    try
+    {
+        /// Deduplicate: a partition adopted several times in one command (or while a previous
+        /// refresh is still pending) needs exactly one refresh mutation. The status command
+        /// lists both pending and in-flight mutations, which is exactly what must be avoided.
+        for (const auto & status : getMutationsStatus())
+        {
+            if (status.is_done || !status.latest_fail_reason.empty())
+                continue;
+            if (status.command.find("MATERIALIZE TTL") == std::string::npos)
+                continue;
+            if (status.block_numbers.contains(partition_id))
+            {
+                LOG_TRACE(log, "Table TTL refresh mutation for partition {} of {} is already pending, not scheduling another one",
+                    partition_id, getStorageID().getNameForLogs());
+                return;
+            }
+        }
+
+        /// Build `MATERIALIZE TTL IN PARTITION <id>` programmatically: the same command shape the
+        /// ALTER flow produces, restricted to the affected partition.
+        auto partition_literal = make_intrusive<ASTLiteral>(partition_id);
+        auto partition_ast = make_intrusive<ASTPartition>();
+        partition_ast->setPartitionID(partition_literal);
+
+        auto alter_command = make_intrusive<ASTAlterCommand>();
+        alter_command->type = ASTAlterCommand::MATERIALIZE_TTL;
+        /// Same idiom as the parser: the partition node is owned by the children list, the raw
+        /// pointer stays valid as long as the alter command does.
+        alter_command->partition = alter_command->children.emplace_back(std::move(partition_ast)).get();
+
+        MutationCommand command;
+        command.ast_text = alter_command->formatWithSecretsOneLine();
+        command.type = MutationCommand::Type::MATERIALIZE_TTL;
+        MutationCommands commands;
+        commands.push_back(std::move(command));
+
+        /// The refresh must only recalculate ttl_infos, never rewrite the part's data files (the
+        /// stored rows are exactly what the source table had), regardless of the user's global
+        /// settings and of the table's `ttl_only_drop_parts`. The switch is read from the
+        /// context the mutation runs under, so force it on a copy of the global context: the
+        /// caller's query context could carry user-provided values and constraints.
+        auto internal_context = Context::createCopy(query_context->getGlobalContext());
+        internal_context->setSetting("materialize_ttl_recalculate_only", true);
+        internal_context->setSetting("mutations_sync", Field(0));
+
+        LOG_TRACE(log, "Scheduling table TTL refresh mutation for partition {} of {}",
+            partition_id, getStorageID().getNameForLogs());
+
+        /// The shared implementation enqueues the mutation for asynchronous execution
+        /// (`mutations_sync = 0` on the internal context) and coordinates replicas on the way.
+        std::static_pointer_cast<IStorage>(shared_from_this())->mutate(commands, internal_context);
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("while scheduling the table TTL refresh mutation of partition {} (the zeroed ttl.txt entry of the adopted part stays in "
+                     "place; a local merge refreshes it via force_ttl)", partition_id);
+        LOG_WARNING(
+            log,
+            "Could not schedule the table TTL refresh mutation for partition {} of {}: {}. The zeroed ttl.txt entry of the adopted part "
+            "stays in place; a local merge refreshes it via force_ttl.",
+            partition_id,
+            getStorageID().getNameForLogs(),
+            e.message());
+    }
+    catch (...) /// NOLINT(bugprone-empty-catch)
+    {
+        LOG_WARNING(
+            log,
+            "Could not schedule the table TTL refresh mutation for partition {} of {}: an unexpected error. The zeroed ttl.txt entry of "
+            "the adopted part stays in place; a local merge refreshes it via force_ttl.",
+            partition_id,
+            getStorageID().getNameForLogs());
+    }
 }
 
 void MergeTreeData::rewriteTTLFileForAdoptedPart(IMergeTreeDataPart & part)
