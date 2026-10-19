@@ -120,6 +120,7 @@
 #include <Storages/MergeTree/Compaction/ConstructFuturePart.h>
 #include <Storages/MergeTree/Compaction/MergeSelectorApplier.h>
 #include <Storages/MergeTree/Compaction/PartProperties.h>
+#include <Storages/MergeTree/TTLShiftDerivation.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/Common.h>
 #include <Storages/MergeTree/Streaming/Subscription/MergeTreeBoundsSubscription.h>
 #include <Storages/MergeTree/Streaming/Subscription/SubscriptionEnrichment.h>
@@ -13447,6 +13448,103 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
     dst_data_part->is_temp = true;
 
     dst_data_part->loadColumnsChecksumsIndexes(require_part_metadata, true);
+
+    /// A part adopted from another table (MOVE/REPLACE/ATTACH PARTITION, move between shards)
+    /// carries the source table's table-TTL provenance. The stored min/max were computed under
+    /// the source table's TTL definition, so consumers on this table (whole-part drop decisions,
+    /// merges) must not trust them until the entry is brought under this table's definition.
+    /// Resolve the entry from metadata alone, in decreasing order of preference:
+    ///
+    /// 1. Same unconditional definition: the stamp already matches - keep the entry as is,
+    ///    adoption stays a pure metadata operation with zero extra IO.
+    /// 2. Shiftable stamp: map the stored boundaries to this table's definition through the
+    ///    exact monotone shift of `TTLShiftDerivation` - still without reading any data.
+    /// 3. Anything else (no stamp, unparsable stamp, different base, conditional TTL): drop the
+    ///    entry (a zero entry means "no TTL calculated", which merges already treat
+    ///    conservatively via force_ttl and which nothing can silently mis-drop on) and let a
+    ///    later MATERIALIZE TTL mutation refresh it from the data.
+    ///
+    /// Cases 2 and 3 rewrite ttl.txt under a dedicated storage transaction: the clone
+    /// transaction above is already committed, and packed storage requires a transaction for
+    /// any file write.
+    if (&src_part->storage != this && metadata_snapshot->hasRowsTTL())
+    {
+        const auto & rows_ttl = metadata_snapshot->getRowsTTL();
+        const String current_ttl_text = rows_ttl.expression_ast->formatIgnoringRedundantParentheses();
+        const auto & adopted_ttl_info = dst_data_part->ttl_infos.table_ttl;
+        const bool same_ttl_definition
+            = rows_ttl.where_expression_ast == nullptr && adopted_ttl_info.source_expression == current_ttl_text;
+
+        bool shifted = false;
+        if (!same_ttl_definition && !adopted_ttl_info.source_expression.empty() && !rows_ttl.where_expression_ast)
+        {
+            if (auto shift = tryDeriveTTLShift(adopted_ttl_info.source_expression, rows_ttl.expression_ast, rows_ttl.expression_source_columns))
+            {
+                const auto & date_lut = DateLUT::serverTimezoneInstance();
+                auto apply_shift = [&](time_t boundary) -> time_t
+                {
+                    Int64 result = static_cast<Int64>(boundary);
+                    if (shift->shift_seconds)
+                        result += shift->shift_seconds;
+                    if (shift->shift_days)
+                        result = static_cast<Int64>(date_lut.addDays(static_cast<UInt32>(result), shift->shift_days));
+                    if (shift->shift_months)
+                        result = static_cast<Int64>(date_lut.addMonths(static_cast<UInt32>(result), shift->shift_months));
+                    return static_cast<time_t>(result);
+                };
+
+                /// Copy first: the fields are shifted in place below, so logging after the
+                /// mutation would otherwise read the new values through the reference.
+                const auto stored = adopted_ttl_info;
+                if (stored.min != 0)
+                {
+                    dst_data_part->ttl_infos.table_ttl.min = apply_shift(stored.min);
+                    dst_data_part->ttl_infos.table_ttl.max = apply_shift(stored.max);
+                }
+                dst_data_part->ttl_infos.table_ttl.source_expression = current_ttl_text;
+                dst_data_part->ttl_infos.updatePartMinMaxTTL(dst_data_part->ttl_infos.table_ttl);
+                shifted = true;
+
+                LOG_TRACE(
+                    log,
+                    "Derived table TTL info for part {} adopted from another table: min={}, max={} (was min={}, max={})",
+                    dst_data_part->name,
+                    dst_data_part->ttl_infos.table_ttl.min,
+                    dst_data_part->ttl_infos.table_ttl.max,
+                    stored.min,
+                    stored.max);
+            }
+        }
+
+        if (same_ttl_definition)
+        {
+            /// Nothing to do: the stored entry is already expressed under this table's definition.
+        }
+        else
+        {
+            if (!shifted)
+            {
+                dst_data_part->ttl_infos.table_ttl = {};
+                LOG_TRACE(
+                    log,
+                    "Invalidated table TTL info of part {} adopted from another table (no trusted or shiftable provenance)",
+                    dst_data_part->name);
+            }
+
+            destination_storage.beginTransaction();
+            try
+            {
+                rewriteTTLFileForAdoptedPart(*dst_data_part);
+            }
+            catch (...)
+            {
+                destination_storage.commitTransaction();
+                throw;
+            }
+            destination_storage.commitTransaction();
+        }
+    }
+
     dst_data_part->modification_time = dst_part_storage->getLastModified().epochTime();
     return std::make_pair(dst_data_part, std::move(temporary_directory_lock));
 }
