@@ -215,3 +215,29 @@ def test_az(started_cluster):
         )
     finally:
         pm.heal_all()
+
+
+def test_least_loaded_falls_back_to_random(started_cluster):
+    """When a node cannot be queried, `least_loaded` warns and connects as `random` does."""
+    config = "/etc/clickhouse-server/config.d/zookeeper_load_balancing.xml"
+    try:
+        # Make zoo1 unresolvable for its clients: none of them can learn the number of connections.
+        for node in (node1, node2, node3):
+            node.replace_in_config(config, "<host>zoo1</host>", "<host>zoo1-unreachable</host>")
+        change_balancing("random", "least_loaded")
+
+        for node in (node1, node2, node3):
+            assert node.contains_in_log("zookeeper_load_balancing=least_loaded cannot query the number of connections")
+            # A node that does not answer is not taken for an empty one: the client connects to
+            # some reachable node and keeps that session.
+            index = node.query("select index from system.zookeeper_connection").strip()
+            assert index in ("1", "2")
+            time.sleep(2)
+            assert node.query("select index from system.zookeeper_connection").strip() == index
+            assert node.query("select 1") == "1\n"
+    finally:
+        for node in (node1, node2, node3):
+            node.replace_in_config(config, "<host>zoo1-unreachable</host>", "<host>zoo1</host>")
+        change_balancing("least_loaded", "random", reload=False)
+        for node in (node1, node2, node3):
+            node.query("system reload config")
