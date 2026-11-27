@@ -705,6 +705,20 @@ private:
     void init(ZooKeeperArgs args_, std::unique_ptr<Coordination::IKeeper> existing_impl);
     void updateAvailabilityZones();
 
+    /// `LEAST_LOADED`: the number of client connections of every node (in the order of `args.hosts`)
+    /// reported through `mntr`. `std::nullopt` when a node does not answer: then the strategy
+    /// degrades to `RANDOM` until the next probe.
+    [[nodiscard]] std::optional<std::vector<UInt64>> probeAliveConnections() const;
+    [[nodiscard]] Priority getNodePriority(size_t index, const DB::GetPriorityForLoadBalancing::Func & get_priority, const std::vector<UInt64> & alive_connections) const;
+    /// Whether the strategy can name an optimal node for this client right now.
+    [[nodiscard]] bool hasOptimalNode(const std::vector<UInt64> & alive_connections) const;
+    /// The optimal node, i.e. the first one of `shuffleHosts` (which probes the nodes again for `LEAST_LOADED`).
+    [[nodiscard]] std::optional<ShuffleHost> getOptimalHost() const;
+    /// Moves the session to the optimal node after `fallback_session_lifetime`. For `LEAST_LOADED` the
+    /// node is re-evaluated when the task runs and the task is rescheduled until the client is on the
+    /// least loaded node.
+    void scheduleReconnectToOptimalNode(ShuffleHost optimal_host);
+
     /// The following methods don't any throw exceptions but return error codes.
     Coordination::Error createImpl(const std::string & path, const std::string & data, int32_t mode, std::string & path_created);
     Coordination::Error removeImpl(const std::string & path, int32_t version);
@@ -808,6 +822,9 @@ private:
     ZooKeeperArgs args;
 
     Strings availability_zones;
+
+    /// Result of the latest probe, empty when it failed or the strategy is not `LEAST_LOADED`.
+    mutable std::vector<UInt64> last_alive_connections;
 
     /// Probability for starting OpenTelemetry traces for Keeper operations (0.0 = no tracing, 1.0 = trace all)
     const float opentelemetry_start_keeper_trace_probability;

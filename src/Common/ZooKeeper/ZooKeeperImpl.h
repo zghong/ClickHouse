@@ -114,6 +114,9 @@ namespace Coordination
 
 using namespace DB;
 
+/// `num_alive_connections` of `node` from its `mntr` reply, `std::nullopt` when it does not answer.
+std::optional<UInt64> queryAliveConnections(const zkutil::ShuffleHost & node, const zkutil::ZooKeeperArgs & args);
+
 /** Usage scenario: look at the documentation for IKeeper class.
   */
 class ZooKeeper final : public IKeeper

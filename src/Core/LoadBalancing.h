@@ -26,6 +26,9 @@ enum class LoadBalancing : uint8_t
     FIRST_OR_RANDOM,
     // round robin across replicas with the same number of errors.
     ROUND_ROBIN,
+    /// Coordination service only (`zookeeper_load_balancing`): prefer the node with the fewest
+    /// client connections, learned through the `mntr` four-letter word command.
+    LEAST_LOADED,
 };
 
 }

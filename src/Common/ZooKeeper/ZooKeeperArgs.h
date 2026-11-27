@@ -17,6 +17,10 @@ namespace zkutil
 constexpr UInt32 ZK_MIN_FALLBACK_SESSION_DEADLINE_SEC = 3 * 60 * 60;
 constexpr UInt32 ZK_MAX_FALLBACK_SESSION_DEADLINE_SEC = 6 * 60 * 60;
 
+/// `LEAST_LOADED`: a client leaves its node only when the node has more than this number of
+/// connections above the least loaded one, otherwise all clients of a node move at once.
+constexpr UInt64 ZK_LEAST_LOADED_HYSTERESIS = 1;
+
 struct ZooKeeperArgs
 {
     struct SessionLifetimeConfiguration

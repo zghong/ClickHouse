@@ -216,3 +216,23 @@ TEST(GetPriorityForLoadBalancing, CopyAndMovePropagateCounter)
         observedHead(src3.getPriorityFunc(LoadBalancing::ROUND_ROBIN, 0, pool_size), pool_size),
         observedHead(dst3.getPriorityFunc(LoadBalancing::ROUND_ROBIN, 0, pool_size), pool_size));
 }
+
+/// `getPriorityFunc` has no information about the number of connections of the nodes, so
+/// `LEAST_LOADED` must not invent a priority there: all nodes tie, as for `RANDOM`. The coordination
+/// client sets the priority itself (see `zkutil::ZooKeeper::shuffleHosts`).
+TEST(GetPriorityForLoadBalancing, LeastLoadedHasNoPriorityFunc)
+{
+    GetPriorityForLoadBalancing lb(LoadBalancing::LEAST_LOADED);
+    auto func = lb.getPriorityFunc(LoadBalancing::LEAST_LOADED, 0, 3);
+    ASSERT_FALSE(func);
+}
+
+/// Unlike `RANDOM`, `LEAST_LOADED` names an optimal node (the least loaded one).
+TEST(GetPriorityForLoadBalancing, LeastLoadedHasOptimalNode)
+{
+    GetPriorityForLoadBalancing lb(LoadBalancing::LEAST_LOADED);
+    ASSERT_TRUE(lb.hasOptimalNode());
+
+    GetPriorityForLoadBalancing random(LoadBalancing::RANDOM);
+    ASSERT_FALSE(random.hasOptimalNode());
+}

@@ -139,3 +139,23 @@ TEST(ZooKeeperArgs, SecureSchemeStrippedForKeeperServerSection)
         args.get_priority_load_balancing.hostname_longest_common_suffix[1],
         DB::getHostNameLongestCommonSuffix(local_hostname, "keeper2"));
 }
+
+/// `least_loaded` is accepted and sets no host name priorities: the priority comes from the nodes.
+TEST(ZooKeeperArgs, LeastLoadedStrategyIsParsed)
+{
+    auto config = configFromXML(R"(<clickhouse>
+    <zookeeper>
+        <zookeeper_load_balancing>least_loaded</zookeeper_load_balancing>
+        <node>
+            <host>zoo1</host>
+            <port>2181</port>
+        </node>
+    </zookeeper>
+</clickhouse>)");
+
+    zkutil::ZooKeeperArgs args(*config, "zookeeper");
+
+    EXPECT_EQ(args.get_priority_load_balancing.load_balancing, DB::LoadBalancing::LEAST_LOADED);
+    EXPECT_TRUE(args.get_priority_load_balancing.hasOptimalNode());
+    EXPECT_FALSE(args.get_priority_load_balancing.getPriorityFunc(DB::LoadBalancing::LEAST_LOADED, 0, args.hosts.size()));
+}

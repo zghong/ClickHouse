@@ -49,6 +49,10 @@ GetPriorityForLoadBalancing::getPriorityFunc(LoadBalancing load_balance, size_t 
             break;
         case LoadBalancing::RANDOM:
             break;
+        /// The priority comes from the nodes themselves and is set by the coordination client
+        /// (see `zkutil::ZooKeeper::shuffleHosts`); elsewhere the strategy degrades to `RANDOM`.
+        case LoadBalancing::LEAST_LOADED:
+            break;
         case LoadBalancing::FIRST_OR_RANDOM:
             get_priority = [offset](size_t i) { return i != offset ? Priority{1} : Priority{0}; };
             break;
@@ -106,6 +110,8 @@ bool GetPriorityForLoadBalancing::hasOptimalNode() const
             return true;
         case LoadBalancing::ROUND_ROBIN:
             return false;
+        case LoadBalancing::LEAST_LOADED:
+            return true;
     }
 }
 

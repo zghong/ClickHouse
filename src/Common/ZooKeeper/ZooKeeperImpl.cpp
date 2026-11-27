@@ -40,6 +40,7 @@
 #include <silk/util/tsc.h>
 #endif
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ShuffleHost.h>
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
 #include <Common/thread_local_rng.h>
@@ -50,6 +51,7 @@
 
 #include <Poco/Net/NetException.h>
 #include <Poco/Net/SocketDefs.h>
+#include <Poco/Net/SocketStream.h>
 #include <Poco/Net/DNS.h>
 #include <Poco/Util/AbstractConfiguration.h>
 
@@ -63,6 +65,7 @@
 #endif
 
 #include <array>
+#include <charconv>
 
 
 namespace ProfileEvents
@@ -398,8 +401,81 @@ std::string peerHostName(const std::string & host_and_port)
     return host_and_port.substr(0, host_and_port.find(':'));
 }
 #endif
-
 }
+
+constexpr std::string_view MNTR_COMMAND = "mntr";
+/// Keeper spells the key `num_alive_connections`, ZooKeeper `zk_num_alive_connections`.
+constexpr std::array<std::string_view, 2> ALIVE_CONNECTIONS_KEYS = {"zk_num_alive_connections\t", "num_alive_connections\t"};
+
+/// Number of client connections of `node`, reported through the `mntr` four-letter word command sent
+/// over the client port (Keeper and ZooKeeper accept a four-letter word instead of a handshake there).
+/// `std::nullopt` when the node cannot be queried or the reply cannot be parsed.
+std::optional<UInt64> queryAliveConnections(const zkutil::ShuffleHost & node, const zkutil::ZooKeeperArgs & args)
+{
+    try
+    {
+        if (!node.address)
+            return std::nullopt;
+
+        Poco::Net::StreamSocket socket;
+        if (node.secure)
+        {
+#if USE_SSL
+            auto secure_socket = Poco::Net::SecureStreamSocket();
+            if (const auto peer_host_name = peerHostName(node.host); !peer_host_name.empty())
+                secure_socket.setPeerHostName(peer_host_name);
+            socket = secure_socket;
+#else
+            throw Poco::Exception(
+                "Communication with ZooKeeper over SSL is disabled because poco library was built without NetSSL support.");
+#endif
+        }
+
+        /// Short: the probe runs on the way to the real connection.
+        const Poco::Timespan probe_timeout = Poco::Timespan(args.connection_timeout_ms * Poco::Timespan::MILLISECONDS);
+        socket.connect(*node.address, probe_timeout);
+        socket.setReceiveTimeout(probe_timeout);
+        socket.setSendTimeout(probe_timeout);
+        socket.setNoDelay(true);
+
+        Poco::Net::SocketInputStream in(socket);
+        Poco::Net::SocketOutputStream out(socket);
+
+        /// The 4 bytes are read by the server as the connection header, which cannot be a
+        /// handshake length, and treated as a four-letter word.
+        out.write(MNTR_COMMAND.data(), MNTR_COMMAND.size());
+        out.flush();
+
+        /// The reply is `<key>\t<value>\n` lines, then the server closes the connection.
+        std::string line;
+        std::optional<UInt64> alive_connections;
+        while (std::getline(in, line))
+        {
+            if (!line.starts_with(ALIVE_CONNECTIONS_KEYS[0]) && !line.starts_with(ALIVE_CONNECTIONS_KEYS[1]))
+                continue;
+
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos)
+                continue;
+
+            UInt64 value = 0;
+            const auto res = std::from_chars(line.data() + tab + 1, line.data() + line.size(), value);
+            if (res.ec == std::errc{})
+                alive_connections = value;
+            break;
+        }
+
+        if (!alive_connections)
+            LOG_TRACE(getLogger("ZooKeeper"), "Node {} replied to `mntr` without a parsable number of alive connections", node.host);
+        return alive_connections;
+    }
+    catch (const Poco::Exception & e)    /// `DB::Exception` derives from it
+    {
+        LOG_TRACE(getLogger("ZooKeeper"), "Cannot query the number of alive connections of node {}: {}", node.host, e.displayText());
+        return std::nullopt;
+    }
+}
+
 
 template <typename T>
 void ZooKeeper::write(const T & x)

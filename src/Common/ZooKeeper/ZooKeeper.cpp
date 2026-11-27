@@ -10,9 +10,10 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/StringUtils.h>
+#include <Common/DNSResolver.h>
 #include <Common/ZooKeeper/IKeeper.h>
-#include <Common/ZooKeeper/ShuffleHost.h>
 #include <Common/ZooKeeper/Types.h>
+#include <Common/ZooKeeper/ShuffleHost.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/quoteString.h>
@@ -28,6 +29,7 @@
 #include <Poco/Net/DNS.h>
 #include <Poco/Util/LayeredConfiguration.h>
 
+#include <atomic>
 #include <functional>
 #include <optional>
 #include <random>
@@ -196,6 +198,17 @@ void ZooKeeper::init(ZooKeeperArgs args_, std::unique_ptr<Coordination::IKeeper>
         chassert(args.implementation == "zookeeper");
         impl = std::move(existing_impl);
         LOG_INFO(log, "Switching to connection to a more optimal node {}", impl->getConnectedHostPort());
+
+        /// The optimal node is re-queried when the task runs, so the one passed here does not matter.
+        if (args.get_priority_load_balancing.load_balancing == DB::LoadBalancing::LEAST_LOADED)
+        {
+            ShuffleHosts shuffled_hosts = shuffleHosts();
+            if (!shuffled_hosts.empty())
+            {
+                scheduleReconnectToOptimalNode(shuffled_hosts[0]);
+                (*reconnect_task)->scheduleAfter(getSecondsUntilReconnect(args) * 1000);
+            }
+        }
     }
     else if (args.implementation == "zookeeper")
     {
@@ -234,44 +247,30 @@ void ZooKeeper::init(ZooKeeperArgs args_, std::unique_ptr<Coordination::IKeeper>
         /// If the balancing strategy has an optimal node then it will be the first in the list
         bool connected_to_suboptimal_node = node_idx && static_cast<UInt8>(*node_idx) != shuffled_hosts[0].original_index;
         bool respect_az = args.prefer_local_availability_zone && !args.client_availability_zone.empty();
+        bool least_loaded = args.get_priority_load_balancing.load_balancing == DB::LoadBalancing::LEAST_LOADED;
         bool may_benefit_from_reconnecting = respect_az || args.get_priority_load_balancing.hasOptimalNode();
-        if (connected_to_suboptimal_node && may_benefit_from_reconnecting)
+        if (least_loaded)
+        {
+            /// `LEAST_LOADED` re-evaluates the optimal node periodically: the node this client is on
+            /// may become the most loaded one without this session expiring. Scheduled even when the
+            /// nodes did not answer this time, they may answer at the next attempt.
+            if (connected_to_suboptimal_node)
+            {
+                auto reconnect_timeout_sec = getSecondsUntilReconnect(args);
+                LOG_DEBUG(log, "Connected to a suboptimal ZooKeeper host ({}, index {})."
+                               " To preserve balance in ZooKeeper usage, this ZooKeeper session will expire in {} seconds",
+                          impl->getConnectedHostPort(), *node_idx, reconnect_timeout_sec);
+            }
+            scheduleReconnectToOptimalNode(shuffled_hosts[0]);
+            (*reconnect_task)->scheduleAfter(getSecondsUntilReconnect(args) * 1000);
+        }
+        else if (connected_to_suboptimal_node && may_benefit_from_reconnecting)
         {
             auto reconnect_timeout_sec = getSecondsUntilReconnect(args);
             LOG_DEBUG(log, "Connected to a suboptimal ZooKeeper host ({}, index {})."
                            " To preserve balance in ZooKeeper usage, this ZooKeeper session will expire in {} seconds",
                       impl->getConnectedHostPort(), *node_idx, reconnect_timeout_sec);
-
-            auto reconnect_task_holder = DB::Context::getGlobalContextInstance()->getSchedulePool()->createTask(DB::StorageID::createEmpty(), "ZKReconnect", [this, optimal_host = shuffled_hosts[0]]()
-            {
-                auto component_guard = Coordination::setCurrentComponent("ZooKeeper::reconnect");
-                try
-                {
-                    LOG_DEBUG(log, "Trying to connect to a more optimal node {}", optimal_host.host);
-                    ShuffleHosts node{optimal_host};
-                    std::unique_ptr<Coordination::IKeeper> new_impl = std::make_unique<Coordination::ZooKeeper>(node, args, zk_log, aggregated_zookeeper_log);
-
-                    auto new_node_idx = new_impl->getConnectedNodeIdx();
-                    chassert(new_node_idx.has_value());
-
-                    /// Maybe the node was unavailable when getting AZs first time, update just in case
-                    if (args.availability_zone_autodetect && availability_zones[*new_node_idx].empty())
-                    {
-                        availability_zones[*new_node_idx] = new_impl->tryGetAvailabilityZone();
-                        LOG_DEBUG(log, "Got availability zone for {}: {}", optimal_host.host, availability_zones[*new_node_idx]);
-                    }
-
-                    optimal_impl = std::move(new_impl);
-                    impl->finalize("Connected to a more optimal node");
-                }
-                catch (...)
-                {
-                    LOG_WARNING(log, "Failed to connect to a more optimal ZooKeeper, will try again later: {}", DB::getCurrentExceptionMessage(/*with_stacktrace*/ false));
-                    (*reconnect_task)->scheduleAfter(getSecondsUntilReconnect(args) * 1000);
-                }
-            });
-            reconnect_task = std::make_unique<DB::BackgroundSchedulePoolTaskHolder>(std::move(reconnect_task_holder));
-            (*reconnect_task)->activate();
+            scheduleReconnectToOptimalNode(shuffled_hosts[0]);
             (*reconnect_task)->scheduleAfter(reconnect_timeout_sec * 1000);
         }
     }
@@ -351,7 +350,12 @@ ZooKeeper::ZooKeeper(
 
 ShuffleHosts ZooKeeper::shuffleHosts() const
 {
-    std::function<Priority(size_t index)> get_priority = args.get_priority_load_balancing.getPriorityFunc(
+    /// Only `LEAST_LOADED` needs the probe, the other strategies must not pay for it.
+    last_alive_connections = args.get_priority_load_balancing.load_balancing == DB::LoadBalancing::LEAST_LOADED
+        ? probeAliveConnections().value_or(std::vector<UInt64>{})
+        : std::vector<UInt64>{};
+
+    auto get_priority = args.get_priority_load_balancing.getPriorityFunc(
         args.get_priority_load_balancing.load_balancing, /* offset for first_or_random */ 0, args.hosts.size());
     ShuffleHosts shuffle_hosts;
     for (size_t i = 0; i < args.hosts.size(); ++i)
@@ -367,8 +371,7 @@ ShuffleHosts ZooKeeper::shuffleHosts() const
         if (!args.client_availability_zone.empty() && !availability_zones[i].empty())
             shuffle_host.az_info = availability_zones[i] == args.client_availability_zone ? ShuffleHost::SAME : ShuffleHost::OTHER;
 
-        if (get_priority)
-            shuffle_host.priority = get_priority(i);
+        shuffle_host.priority = getNodePriority(i, get_priority, last_alive_connections);
         shuffle_host.randomize();
         shuffle_hosts.emplace_back(shuffle_host);
     }
@@ -376,6 +379,140 @@ ShuffleHosts ZooKeeper::shuffleHosts() const
     ::sort(shuffle_hosts.begin(), shuffle_hosts.end(), ShuffleHost::compare);
 
     return shuffle_hosts;
+}
+
+namespace
+{
+/// Resolves `host` the way `Coordination::ZooKeeper::connect` does, so the probe and the
+/// subsequent connection see the same address.
+std::optional<ShuffleHost> resolveProbeHost(const String & host)
+{
+    ShuffleHost node;
+    node.host = host;
+    node.secure = startsWith(node.host, "secure://");
+    if (node.secure)
+        node.host.erase(0, strlen("secure://"));
+    try
+    {
+        node.address = DB::DNSResolver::instance().resolveAddress(node.host);
+        return node;
+    }
+    catch (...)
+    {
+        LOG_TRACE(getLogger("ZooKeeper"), "Cannot resolve ZooKeeper host {} to query its number of connections: {}", node.host, DB::getCurrentExceptionMessage(/*with_stacktrace*/ false));
+        return std::nullopt;
+    }
+}
+}
+
+std::optional<std::vector<UInt64>> ZooKeeper::probeAliveConnections() const
+{
+    std::vector<UInt64> alive_connections(args.hosts.size());
+    for (size_t i = 0; i < args.hosts.size(); ++i)
+    {
+        auto node = resolveProbeHost(args.hosts[i]);
+        auto count = node ? Coordination::queryAliveConnections(*node, args) : std::nullopt;
+        if (!count)
+        {
+            /// A node which did not answer must not be taken for an empty one: fall back to `RANDOM`.
+            static std::atomic<bool> warned = false;
+            if (!warned.exchange(true))
+                LOG_WARNING(log, "zookeeper_load_balancing=least_loaded cannot query the number of connections of ZooKeeper host {}: {}"
+                                 " The clients will connect as with `random` until every node answers."
+                                 " Allow the `mntr` four-letter word command on every ZooKeeper/Keeper node"
+                                 " (keeper_server.four_letter_word_allow_list) or use another zookeeper_load_balancing",
+                    args.hosts[i], node ? "no `mntr` reply" : "cannot resolve the host");
+            return std::nullopt;
+        }
+        alive_connections[i] = *count;
+    }
+    LOG_TRACE(log, "Number of alive connections of ZooKeeper hosts: [{}]", fmt::join(alive_connections, ", "));
+    return alive_connections;
+}
+
+Priority ZooKeeper::getNodePriority(size_t index, const DB::GetPriorityForLoadBalancing::Func & get_priority, const std::vector<UInt64> & alive_connections) const
+{
+    if (!alive_connections.empty())
+    {
+        /// `LEAST_LOADED` with a successful probe: fewer connections means higher priority.
+        chassert(index < alive_connections.size());
+        return Priority{static_cast<Priority::Value>(alive_connections[index])};
+    }
+    if (get_priority)
+        return get_priority(index);
+    return Priority{};
+}
+
+bool ZooKeeper::hasOptimalNode(const std::vector<UInt64> & alive_connections) const
+{
+    if (args.get_priority_load_balancing.load_balancing == DB::LoadBalancing::LEAST_LOADED)
+        return !alive_connections.empty();
+    return args.get_priority_load_balancing.hasOptimalNode();
+}
+
+std::optional<ShuffleHost> ZooKeeper::getOptimalHost() const
+{
+    ShuffleHosts shuffled_hosts = shuffleHosts();
+    if (!hasOptimalNode(last_alive_connections) || shuffled_hosts.empty())
+        return std::nullopt;
+    return shuffled_hosts[0];
+}
+
+void ZooKeeper::scheduleReconnectToOptimalNode(ShuffleHost optimal_host)
+{
+    bool reevaluate_optimal_node = args.get_priority_load_balancing.load_balancing == DB::LoadBalancing::LEAST_LOADED;
+    auto reconnect_task_holder = DB::Context::getGlobalContextInstance()->getSchedulePool()->createTask(DB::StorageID::createEmpty(), "ZKReconnect", [this, optimal_host, reevaluate_optimal_node]() mutable
+    {
+        auto component_guard = Coordination::setCurrentComponent("ZooKeeper::reconnect");
+        try
+        {
+            if (reevaluate_optimal_node)
+            {
+                /// The nodes are re-queried; when they do not answer the session stays where it is.
+                auto new_optimal_host = getOptimalHost();
+                if (!new_optimal_host)
+                {
+                    (*reconnect_task)->scheduleAfter(getSecondsUntilReconnect(args) * 1000);
+                    return;
+                }
+                optimal_host = *new_optimal_host;
+                const auto current = impl->getConnectedNodeIdx();
+                if (current && last_alive_connections[*current] <= last_alive_connections[optimal_host.original_index] + ZK_LEAST_LOADED_HYSTERESIS)
+                {
+                    /// Moving would only make the two nodes swap their loads: re-check later.
+                    (*reconnect_task)->scheduleAfter(getSecondsUntilReconnect(args) * 1000);
+                    return;
+                }
+            }
+
+            LOG_DEBUG(log, "Trying to connect to a more optimal node {}", optimal_host.host);
+            ShuffleHosts node{optimal_host};
+            std::unique_ptr<Coordination::IKeeper> new_impl = std::make_unique<Coordination::ZooKeeper>(node, args, zk_log, aggregated_zookeeper_log);
+
+            auto new_node_idx = new_impl->getConnectedNodeIdx();
+            chassert(new_node_idx.has_value());
+
+            /// Maybe the node was unavailable when getting AZs first time, update just in case
+            if (args.availability_zone_autodetect && availability_zones[*new_node_idx].empty())
+            {
+                availability_zones[*new_node_idx] = new_impl->tryGetAvailabilityZone();
+                LOG_DEBUG(log, "Got availability zone for {}: {}", optimal_host.host, availability_zones[*new_node_idx]);
+            }
+
+            optimal_impl = std::move(new_impl);
+            impl->finalize("Connected to a more optimal node");
+
+            if (reevaluate_optimal_node)
+                (*reconnect_task)->scheduleAfter(getSecondsUntilReconnect(args) * 1000);
+        }
+        catch (...)
+        {
+            LOG_WARNING(log, "Failed to connect to a more optimal ZooKeeper, will try again later: {}", DB::getCurrentExceptionMessage(/*with_stacktrace*/ false));
+            (*reconnect_task)->scheduleAfter(getSecondsUntilReconnect(args) * 1000);
+        }
+    });
+    reconnect_task = std::make_unique<DB::BackgroundSchedulePoolTaskHolder>(std::move(reconnect_task_holder));
+    (*reconnect_task)->activate();
 }
 
 

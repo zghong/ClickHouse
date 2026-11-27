@@ -1940,6 +1940,7 @@ There is also the `zookeeper_load_balancing` setting (optional) which lets you s
 | `hostname_levenshtein_distance`  | just like nearest_hostname, but it compares hostname in a levenshtein distance manner.                                         |
 | `first_or_random`                | selects the first ZooKeeper node, if it's not available then randomly selects one of remaining ZooKeeper nodes.                |
 | `round_robin`                    | selects the first ZooKeeper node, if reconnection happens selects the next.                                                    |
+| `least_loaded`                   | selects the ZooKeeper node with the fewest client connections and re-evaluates the choice every `fallback_session_lifetime`. The nodes must allow the `mntr` four-letter word command (ClickHouse Keeper does by default, ZooKeeper needs `zookeeper.4lw.commands.whitelist`), otherwise the clients connect as with `random` and a warning is logged. |
 
 **Example configuration**
 
@@ -1959,7 +1960,7 @@ There is also the `zookeeper_load_balancing` setting (optional) which lets you s
     <root>/path/to/zookeeper/node</root>
     <!-- Optional. Zookeeper digest ACL string. -->
     <identity>user:password</identity>
-    <!--<zookeeper_load_balancing>random / in_order / nearest_hostname / hostname_levenshtein_distance / first_or_random / round_robin</zookeeper_load_balancing>-->
+    <!--<zookeeper_load_balancing>random / in_order / nearest_hostname / hostname_levenshtein_distance / first_or_random / round_robin / least_loaded</zookeeper_load_balancing>-->
     <zookeeper_load_balancing>random</zookeeper_load_balancing>
     <!-- Optional. Enable 64-bit transaction IDs. -->
     <use_xid_64>false</use_xid_64>
